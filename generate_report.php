@@ -1,0 +1,136 @@
+<?php
+session_start();
+include 'db_connect.php';
+
+if (!isset($_SESSION['user_id'])) {
+    header('Location: index.php'); exit;
+}
+
+$role = $_SESSION['role'];
+$allowed = ['admin', 'fleet_manager', 'fleet_staff', 'driver', 'conductor'];
+if (!in_array($role, $allowed)) {
+    die("Access denied.");
+}
+
+// === CHECK TCPDF EXISTS ===
+$tcpdf_path = 'tcpdf/tcpdf.php';
+if (!file_exists($tcpdf_path)) {
+    die("
+        <div style='font-family: Poppins, sans-serif; text-align:center; padding:30px; background:#fff; margin:50px auto; max-width:700px; border:2px solid #e74c3c; border-radius:12px;'>
+            <h3 style='color:#c0392b;'>TCPDF Library Missing!</h3>
+            <p>Please install TCPDF to generate PDF reports:</p>
+            <ol style='text-align:left; margin:20px auto; max-width:600px; background:#fdf2f2; padding:15px; border-radius:8px;'>
+                <li>Download: <a href='https://github.com/tecnickcom/TCPDF/archive/refs/heads/main.zip' target='_blank' style='color:#003087;'>TCPDF ZIP</a></li>
+                <li>Extract the ZIP</li>
+                <li>Rename folder to <code>tcpdf</code></li>
+                <li>Copy <code>tcpdf</code> folder to: <code>C:\\xampp\\htdocs\\Nawala\\tcpdf\\</code></li>
+                <li>Refresh this page</li>
+            </ol>
+            <p><a href='generate_report.php' style='background:#003087; color:white; padding:10px 20px; border-radius:8px; text-decoration:none;'>Try Again</a></p>
+        </div>
+    ");
+}
+
+require_once($tcpdf_path);
+
+// === GET FILTERS ===
+$search = $_GET['search'] ?? '';
+$category = $_GET['category'] ?? '';
+$type = $_GET['type'] ?? '';
+$status = $_GET['status'] ?? '';
+
+$sql = "SELECT i.*, u.username AS reporter, c.username AS claimed_by 
+        FROM items i 
+        LEFT JOIN users u ON i.user_id = u.id 
+        LEFT JOIN users c ON i.claimed_by = c.id 
+        WHERE 1=1";
+$params = [];
+
+if ($search) { 
+    $sql .= " AND (i.description LIKE ? OR i.route LIKE ?)"; 
+    $params[] = "%$search%"; $params[] = "%$search%"; 
+}
+if ($category) { $sql .= " AND i.category = ?"; $params[] = $category; }
+if ($type) { $sql .= " AND i.type = ?"; $params[] = $type; }
+if ($status) { $sql .= " AND i.status = ?"; $params[] = $status; }
+
+$sql .= " ORDER BY i.report_time DESC";
+$stmt = $pdo->prepare($sql);
+$stmt->execute($params);
+$items = $stmt->fetchAll();
+
+// === GENERATE PDF ===
+$pdf = new TCPDF(PDF_PAGE_ORIENTATION, PDF_UNIT, PDF_PAGE_FORMAT, true, 'UTF-8', false);
+
+$pdf->SetCreator('Nawala');
+$pdf->SetAuthor('Nawala System');
+$pdf->SetTitle('Lost & Found Report');
+$pdf->SetSubject('Items Report');
+$pdf->SetMargins(15, 20, 15);
+$pdf->SetHeaderMargin(10);
+$pdf->SetFooterMargin(10);
+$pdf->SetAutoPageBreak(TRUE, 15);
+
+$pdf->AddPage();
+
+// === HEADER ===
+$pdf->SetFont('helvetica', 'B', 18);
+$pdf->Cell(0, 15, 'NAWALA - Lost & Found Report', 0, 1, 'C');
+$pdf->SetFont('helvetica', '', 11);
+$pdf->Cell(0, 10, 'Generated on: ' . date('F j, Y \a\t g:i A'), 0, 1, 'C');
+$pdf->Ln(8);
+
+// === SUMMARY ===
+$total = count($items);
+$claimed = array_filter($items, fn($i) => $i['status'] === 'claimed');
+$claimed_count = count($claimed);
+$recovery_rate = $total > 0 ? round(($claimed_count / $total) * 100, 1) : 0;
+
+$pdf->SetFont('helvetica', 'B', 12);
+$pdf->SetFillColor(240, 248, 255);
+$pdf->Cell(0, 10, "Summary: $total items | $claimed_count claimed | $recovery_rate% recovery rate", 0, 1, 'L', true);
+$pdf->Ln(5);
+
+// === TABLE ===
+$pdf->SetFont('helvetica', '', 9);
+$html = '<table border="1" cellpadding="6" cellspacing="0">
+<thead>
+<tr style="background-color:#003087; color:white; font-weight:bold;">
+    <th width="5%"><b>ID</b></th>
+    <th width="8%"><b>Type</b></th>
+    <th width="10%"><b>Category</b></th>
+    <th width="28%"><b>Description</b></th>
+    <th width="10%"><b>Route</b></th>
+    <th width="10%"><b>Status</b></th>
+    <th width="15%"><b>Claimed By</b></th>
+    <th width="14%"><b>Reported</b></th>
+</tr>
+</thead><tbody>';
+
+foreach ($items as $item) {
+    $status_color = $item['status'] === 'claimed' ? '#27ae60' : 
+                   ($item['status'] === 'pending' ? '#f39c12' : '#95a5a6');
+    
+    $html .= '<tr>
+        <td>' . $item['id'] . '</td>
+        <td>' . ucfirst($item['type']) . '</td>
+        <td>' . ucfirst($item['category']) . '</td>
+        <td>' . htmlspecialchars(substr($item['description'], 0, 80)) . (strlen($item['description']) > 80 ? '...' : '') . '</td>
+        <td>' . ($item['route'] ?: '—') . '</td>
+        <td style="color:' . $status_color . '; font-weight:bold;">' . ucfirst($item['status']) . '</td>
+        <td>' . ($item['claimed_by'] ?: '—') . '</td>
+        <td>' . date('M j, Y g:i A', strtotime($item['report_time'])) . '</td>
+    </tr>';
+}
+$html .= '</tbody></table>';
+
+$pdf->writeHTML($html, true, false, true, false, '');
+
+// === FOOTER NOTE ===
+$pdf->Ln(10);
+$pdf->SetFont('helvetica', 'I', 9);
+$pdf->Cell(0, 10, 'Report generated by Nawala Lost & Found System', 0, 1, 'C');
+
+// === OUTPUT ===
+$pdf->Output('nawala_report_' . date('Y-m-d_H-i') . '.pdf', 'D'); // D = force download
+?>
